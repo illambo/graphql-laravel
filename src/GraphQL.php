@@ -76,6 +76,28 @@ class GraphQL
     /** @var Type[] */
     protected $typesInstances = [];
 
+    /** Name of the schema `$typesInstances` currently belongs to. */
+    private ?string $activeSchema = null;
+
+    /**
+     * Types registered outside of building a schema, i.e. available to all schemas.
+     *
+     * @var array<string,object|string>
+     */
+    private array $sharedTypes = [];
+
+    private bool $buildingSchema = false;
+
+    /** Name of the schema being executed, if any. */
+    private ?string $executingSchema = null;
+
+    /**
+     * Own types of the built schemas which are currently not active.
+     *
+     * @var array<string,array{types: array<string,object|string>, instances: Type[]}>
+     */
+    private array $schemaTypes = [];
+
     /** @var Repository */
     protected $config;
 
@@ -90,19 +112,56 @@ class GraphQL
         /** @var string $schemaName */
         $schemaName = $schemaName ?? $this->config->get('graphql.default_schema', 'default');
 
+        $this->activateSchema($schemaName);
+
         if (isset($this->schemas[$schemaName])) {
             return $this->schemas[$schemaName];
         }
 
         $this->clearTypeInstances();
 
+        // Not the types of another schema, which may use the same names
+        $this->types = $this->sharedTypes;
+
         $schemaConfig = static::getNormalizedSchemaConfiguration($schemaName);
 
-        $schema = $this->buildSchemaFromConfig($schemaConfig);
+        $this->buildingSchema = true;
+
+        try {
+            $schema = $this->buildSchemaFromConfig($schemaConfig);
+        } finally {
+            $this->buildingSchema = false;
+        }
 
         $this->addSchema($schemaName, $schema);
 
         return $schema;
+    }
+
+    /**
+     * Types are loaded lazily, i.e. also while executing an operation, and a
+     * schema must always be served the same type instances. Thus, when switching
+     * between schemas within the same process, each one gets its own back.
+     */
+    private function activateSchema(string $schemaName): void
+    {
+        if ($schemaName === $this->activeSchema) {
+            return;
+        }
+
+        if (null !== $this->activeSchema && isset($this->schemas[$this->activeSchema])) {
+            $this->schemaTypes[$this->activeSchema] = ['types' => $this->types, 'instances' => $this->typesInstances];
+        }
+
+        // Otherwise it's built with the current types, also if added via `addSchema()`
+        if (isset($this->schemaTypes[$schemaName])) {
+            // Also shared types registered meanwhile, but not those of other schemas
+            $this->types = array_replace($this->sharedTypes, $this->schemaTypes[$schemaName]['types']);
+            $this->typesInstances = $this->schemaTypes[$schemaName]['instances'];
+            unset($this->schemaTypes[$schemaName]);
+        }
+
+        $this->activeSchema = $schemaName;
     }
 
     /**
@@ -162,12 +221,22 @@ class GraphQL
      */
     protected function executeAndReturnResult(string $schemaName, Schema $schema, OperationParams $params, $rootValue = null, $contextValue = null): ExecutionResult
     {
+        $outerSchema = $this->executingSchema;
+        $this->executingSchema = $schemaName;
+
         try {
             $middleware = $this->executionMiddleware($schemaName);
 
             return $this->executeViaMiddleware($middleware, $schemaName, $schema, $params, $rootValue, $contextValue);
         } catch (Error $error) {
             return new ExecutionResult(null, [$error]);
+        } finally {
+            $this->executingSchema = $outerSchema;
+
+            // A resolver executed an operation against another schema
+            if (null !== $outerSchema) {
+                $this->activateSchema($outerSchema);
+            }
         }
     }
 
@@ -283,6 +352,10 @@ class GraphQL
         }
 
         $this->types[$name] = $class;
+
+        if (!$this->buildingSchema) {
+            $this->sharedTypes[$name] = $class;
+        }
     }
 
     /**
@@ -434,6 +507,9 @@ class GraphQL
     public function addSchema(string $name, Schema $schema): void
     {
         $this->schemas[$name] = $schema;
+
+        // Belongs to the schema which has been replaced, if any
+        unset($this->schemaTypes[$name]);
     }
 
     /**
@@ -503,6 +579,12 @@ class GraphQL
         if (isset($this->types[$name])) {
             unset($this->types[$name]);
         }
+
+        unset($this->sharedTypes[$name]);
+
+        foreach (array_keys($this->schemaTypes) as $schemaName) {
+            unset($this->schemaTypes[$schemaName]['types'][$name]);
+        }
     }
 
     public function clearSchema(string $name): void
@@ -510,16 +592,18 @@ class GraphQL
         if (isset($this->schemas[$name])) {
             unset($this->schemas[$name]);
         }
+
+        unset($this->schemaTypes[$name]);
     }
 
     public function clearTypes(): void
     {
-        $this->types = [];
+        $this->types = $this->sharedTypes = $this->schemaTypes = [];
     }
 
     public function clearSchemas(): void
     {
-        $this->schemas = [];
+        $this->schemas = $this->schemaTypes = [];
     }
 
     /**

@@ -4,6 +4,7 @@ CHANGELOG
 [Next release](https://github.com/rebing/graphql-laravel/compare/10.2.0...master)
 
 ### Fixed
+- Alternately executing operations against multiple schemas within the same process does not fail anymore with e.g. "Found duplicate type in schema". Each schema keeps its own types, also pagination types, which crashed with "Call to undefined method PaginationType::toType()" once another schema was built
 - Require `thecodingmachine/safe` 3.4 or newer to avoid missing function wrappers on PHP 8.6. PHP 8.6 is tested with Laravel 13; Laravel 12's PHP 8.6 session-handler failures remain non-blocking in CI. [\#1292 / mfn](https://github.com/rebing/graphql-laravel/pull/1292)
 
 2026-11-09, 10.2.0
